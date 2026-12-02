@@ -1,0 +1,40 @@
+{
+  "$schema": "https://acode.app/schema/plugin/v0.1.0.json",
+  "id": "com.rezvorck.gradleandroidbuilder",
+  "name": "Gradle Android Builder",
+  "main": "main.js",
+  "version": "1.0.2",
+  "readme": "readme.md",
+  "changelogs": "changelog.md",
+  "icon": "icon.png",
+  "files": [
+    "android-env.sh",
+    "template.zip"
+  ],
+  "minVersionCode": 963,
+  "license": "MIT",
+  "repository": "https://github.com/rezvorck/gradle-android-builder",
+  "keywords": [
+    "android",
+    "gradle",
+    "build",
+    "apk",
+    "aab",
+    "aar",
+    "java",
+    "kotlin",
+    "ndk",
+    "cmake",
+    "assembleRelease",
+    "assembleDebug",
+    "project template"
+  ],
+  "price": 0,
+  "permissions": [],
+  "author": {
+    "name": "rezvorck",
+    "email": "rezvorck@gmail.com",
+    "github": "rezvorck",
+    "url": "https://t.me/rezvorck"
+  }
+}
