@@ -9,7 +9,12 @@
   const DEFAULTS = {
     extraArgs: "",
     envDir: "",
+    lspJava: true,
+    lspKotlin: true,
+    lspXml: true,
   };
+  // Terminal-visible location of the environment created by android-env.sh (HOME=/public in Acode's terminal).
+  const DEFAULT_ENV_DIR = "/public/.android-build-env";
 
   const MENU = [
     { value: "assembleRelease", text: "Build Release", icon: "verified" },
@@ -106,6 +111,23 @@
     return entries;
   }
 
+  // Acode's LSP client applies additionalTextEdits (the import line of a completion) only to PLAIN-TEXT items; an item marked
+  // as a snippet takes the snippet path and loses the edit. With snippet support declared (needed for method arguments like
+  // w(${1:tag}, ${2:msg})) JDT LS and kotlin-language-server mark every item as a snippet. So completion responses are
+  // rewritten on the client: an item that carries an import and whose text has no snippet syntax (a type name) becomes plain
+  // text, everything else stays a snippet.
+  const plainTextImports = (result) => {
+    const items = Array.isArray(result) ? result : result && Array.isArray(result.items) ? result.items : null;
+    if (!items) return result;
+    for (const item of items) {
+      if (!item || !Array.isArray(item.additionalTextEdits) || !item.additionalTextEdits.length) continue;
+      const text = (item.textEdit && item.textEdit.newText) || item.textEditText || item.insertText || item.label || "";
+      if (/[$]/.test(text)) continue;
+      item.insertTextFormat = 1;
+    }
+    return result;
+  };
+
   function* ancestors(url) {
     let d = url.endsWith("/") ? url : dirname(url);
     while (d) {
@@ -143,9 +165,13 @@
       this.registerCommands();
       this.listen();
       await this.refresh(false);
+      this.registerLanguageServers();
+      this.setClientIdleGrace();
+      this._timer = setInterval(() => this.superviseClients(), 1500); // superviseClients() catches its own errors
     }
 
     async destroy() {
+      clearInterval(this._timer);
       for (const [target, event, fn] of this._handlers) {
         try {
           target.off(event, fn);
@@ -159,6 +185,10 @@
         } catch (e) {}
       }
       this._commands = [];
+      try {
+        const lsp = acode.require("lsp");
+        if (lsp && lsp.servers && typeof lsp.servers.unregister === "function") for (const id of this._lspIds || []) lsp.servers.unregister(id);
+      } catch (e) {}
       if (this.$btn) {
         this.$btn.onclick = null;
         this.$btn.remove();
@@ -195,6 +225,124 @@
         if (t !== null) return t;
       }
       return null;
+    }
+
+    // Acode's createFile/createDirectory fail when the path appeared meanwhile (another task of this plugin or Acode's
+    // own file manager): the content is then written to the existing file — the result is the same.
+    async writeText(url, text) {
+      if (await this.exists(url)) return this.fs(url).writeFile(text);
+      try {
+        await this.fs(dirname(url)).createFile(basename(url), text);
+      } catch (e) {
+        await this.fs(url).writeFile(text);
+      }
+    }
+    async ensureFile(url) {
+      if (await this.exists(url)) return;
+      try {
+        await this.fs(dirname(url)).createFile(basename(url), "");
+      } catch (e) {
+        if (!(await this.exists(url))) throw e;
+      }
+    }
+    async ensureDir(url) {
+      if (await this.exists(url)) return;
+      try {
+        await this.fs(dirname(url)).createDirectory(basename(url));
+      } catch (e) {
+        if (!(await this.exists(url))) throw e;
+      }
+    }
+
+    // Acode's terminal has HOME=/public, bound to <dataDirectory>/public — the environment lives in <dataDirectory>/public/.android-build-env.
+    async dataDir() {
+      const dir = window.cordova?.file?.dataDirectory;
+      return typeof dir === "string" && /^file:/i.test(dir) ? joinUrl(dir.endsWith("/") ? dir : dir + "/", "public") + "/" : null;
+    }
+
+    // Highest installed SDK platform that has android.jar: { jar, src } as terminal paths for the Eclipse .classpath.
+    async findAndroidJar() {
+      const dataDir = await this.dataDir();
+      if (!dataDir || (this.settings.envDir && this.settings.envDir.trim())) return null;
+      const env = this.envDir();
+      const fsRoot = joinUrl(dataDir, ".android-build-env/android-sdk/platforms/");
+      let entries;
+      try {
+        entries = await this.fs(fsRoot).lsDir();
+      } catch (e) {
+        return null;
+      }
+      const platforms = (Array.isArray(entries) ? entries : [])
+        .map((e) => ({ name: e.name || basename(e.url || ""), url: e.url || joinUrl(fsRoot, e.name) }))
+        .filter((e) => /^android-\d+(?:\.\d+)?$/.test(e.name))
+        .sort((a, b) => parseFloat(b.name.slice(8)) - parseFloat(a.name.slice(8)));
+      for (const p of platforms) {
+        if (!(await this.exists(joinUrl(p.url.endsWith("/") ? p.url : p.url + "/", "android.jar")))) continue;
+        const dir = `${env}/android-sdk/platforms/${p.name}`;
+        const src = await this.exists(joinUrl(p.url.endsWith("/") ? p.url : p.url + "/", "android-stubs-src.jar")) ? `${dir}/android-stubs-src.jar` : null;
+        return { jar: `${dir}/android.jar`, src };
+      }
+      return null;
+    }
+
+    // A fresh project (New project, git clone) has no Eclipse metadata yet, so jdt.ls would treat its files as
+    // "non-project". The plugin writes a minimal .project/.classpath (source folders + android.jar with sources) and
+    // kls-classpath.sh itself — no terminal needed — and restarts the servers; the full files (R.jar, dependencies)
+    // come from the build scripts after the first build.
+    // One run per project at a time: the file events of a project being created trigger doRefresh() -> ensureLspFiles()
+    // while newProject() calls it too; two concurrent runs raced on createFile(".classpath") and Acode answered
+    // "Path already exists". Concurrent callers share the running promise.
+    ensureLspFiles(project) {
+      if (!project) return Promise.resolve(false);
+      const running = this._ensuring || (this._ensuring = new Map());
+      if (running.has(project.url)) return running.get(project.url);
+      const job = this._ensureLspFiles(project).finally(() => running.delete(project.url));
+      running.set(project.url, job);
+      return job;
+    }
+
+    async _ensureLspFiles(project) {
+      const s = this.settings;
+      if (!project || !(s.lspJava || s.lspKotlin)) return false;
+      if (!(await this.readFirst(project.url, ["settings.gradle", "settings.gradle.kts"]))) return false;
+      if (await this.exists(joinUrl(project.url, ".project"))) return false;
+      const dataDir = await this.dataDir();
+      if (!dataDir || !(await this.exists(joinUrl(dataDir, ".android-build-env/env.sh")))) return false; // no environment yet: the first build creates everything
+      const android = s.lspJava || s.lspKotlin ? await this.findAndroidJar() : null;   // the Kotlin pre-filled cache needs android.jar too
+      if (s.lspJava && !android) return false;
+      const modules = await this.modulesOf(project);
+      const srcs = (modules.length ? modules : [":app"]).map((m) => m.replace(/^:/, "").split(":").join("/") + "/src/main/java");
+      const esc = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      if (s.lspJava) {
+        const libs = [`  <classpathentry kind="lib" path="${android.jar}"${android.src ? ` sourcepath="${android.src}"` : ""}/>`];
+        const classpath = '<?xml version="1.0" encoding="UTF-8"?>\n<classpath>\n' + srcs.map((p) => `  <classpathentry kind="src" path="${p}"/>`).join("\n") + "\n" + libs.join("\n")
+          + '\n  <classpathentry kind="con" path="org.eclipse.jdt.launching.JRE_CONTAINER"/>\n  <classpathentry kind="output" path=".gradle/lsp-bin"/>\n</classpath>\n';
+        const proj = `<?xml version="1.0" encoding="UTF-8"?>\n<projectDescription>\n\t<name>${esc(project.name)}</name>\n\t<comment>Created by Gradle Android Builder for the Java language server (Eclipse JDT LS).</comment>\n\t<projects></projects>\n\t<buildSpec>\n\t\t<buildCommand>\n\t\t\t<name>org.eclipse.jdt.core.javabuilder</name>\n\t\t\t<arguments></arguments>\n\t\t</buildCommand>\n\t</buildSpec>\n\t<natures>\n\t\t<nature>org.eclipse.jdt.core.javanature</nature>\n\t</natures>\n</projectDescription>\n`;
+        await this.writeText(joinUrl(project.url, ".classpath"), classpath);
+        await this.writeText(joinUrl(project.url, ".project"), proj);
+      }
+      if (s.lspKotlin) {
+        // kls-classpath.sh: ONE line of ':'-joined jar paths printed by the tool script (the build refreshes the cache behind it)
+        await this.writeText(joinUrl(project.url, "kls-classpath.sh"), `#!/bin/sh\n# kotlin-language-server reads <project>/kls-classpath.sh: ONE line of ':'-joined jar paths (Gradle Android Builder).\nexec sh "${this.envDir()}/lsp/bin/android-env.sh" lsp-project classpath-only "$(cd "$(dirname "$0")" && pwd -P)"\n`);
+        // Pre-filled classpath cache (android.jar): the script would otherwise run Gradle for a fresh project and the
+        // Kotlin server, which runs the script on start, would give up with an empty classpath. The first build refreshes it.
+        if (android && !(await this.exists(joinUrl(project.url, ".gradle/lsp-classpath.txt")))) {
+          await this.ensureDir(joinUrl(project.url, ".gradle"));
+          await this.writeText(joinUrl(project.url, ".gradle/lsp-classpath.txt"), `${android.jar}\n`);
+          await this.writeText(joinUrl(project.url, ".gradle/lsp-classpath.stamp"), "");
+        }
+      }
+      const lines = [...(s.lspJava ? [".project", ".classpath"] : []), ...(s.lspKotlin ? ["kls-classpath.sh"] : [])];   // only what was written
+      // .gitignore is only ever appended to: the existing content is kept; when it cannot be read the file is left alone.
+      const gi = joinUrl(project.url, ".gitignore");
+      const cur = await this.readText(gi);
+      if (cur !== null) {
+        const missing = lines.filter((l) => !cur.split("\n").includes(l));
+        if (missing.length) await this.writeText(gi, (cur ? cur.replace(/\n*$/, "\n") : "") + "\n# IDE metadata for the language servers (Gradle Android Builder)\n" + missing.join("\n") + "\n");
+      }
+      await this.refreshServers(project, true);
+      window.toast(`Language server files created for ${project.name}`, 3000);
+      return true;
     }
 
     async isAndroidProject(dir) {
@@ -269,6 +417,31 @@
       }
       this.projects = found;
       this.updateButton();
+      await this.writeKlsRoots();
+      // Fresh projects (New project, git clone, a folder just opened) get their Eclipse/Kotlin metadata before the first
+      // file is opened, so the shared server imports the project right away instead of starting with a rootless one.
+      for (const p of this.projects) {
+        if (!(await this.exists(joinUrl(p.url, ".project")))) this.ensureLspFiles(p).catch((e) => console.error("[gradle-android-builder] ensureLspFiles:", e));
+      }
+      this.watchActiveFile();
+    }
+
+    // kotlin-language-server's GLOBAL classpath script (~/.config/kotlin-language-server/classpath.sh, written by the
+    // build script, run with the first workspace root as the working directory) prints the union of the classpaths of the
+    // projects listed here: a fresh project's own kls-classpath.sh is not executable until its first build (KLS ignores
+    // non-executable scripts), so without this list the Kotlin server starts without any classpath.
+    async writeKlsRoots() {
+      try {
+        if (!this.settings.lspKotlin) return;
+        const dataDir = await this.dataDir();
+        if (!dataDir || !(await this.exists(joinUrl(dataDir, ".android-build-env/lsp/bin/kotlin-language-server")))) return;
+        const text = this.projects.map((p) => p.path).join("\n") + (this.projects.length ? "\n" : "");
+        if (text === this._klsRoots) return;
+        await this.writeText(joinUrl(dataDir, ".android-build-env/lsp/kls-roots.txt"), text);
+        this._klsRoots = text;
+      } catch (e) {
+        console.error("[gradle-android-builder] writeKlsRoots:", e);
+      }
     }
 
     updateButton() {
@@ -424,6 +597,12 @@
         { key: "newProject", text: "New project", icon: "folder-add", info: "Empty Android project in the open folder", chevron: true },
         { key: "extraArgs", text: "gradlew arguments", icon: "terminal", prompt: "For example: --no-daemon --stacktrace", value: s.extraArgs, info: "Appended to the build command" },
         { key: "envDir", text: "Environment directory", icon: "folder", prompt: "ANDROID_BUILD_ENV", value: s.envDir, info: "Empty — ~/.android-build-env" },
+        // Acode renders `checkbox` as the STATE of the switch (not a flag): `checkbox: true, value: <state>` made every switch
+        // show "on" after a restart whatever was stored, so the plugin looked enabled while it ran with the servers off.
+        { key: "lspJava", text: "Java: Eclipse JDT LS", icon: "code", checkbox: s.lspJava, info: "Completion with auto-import, diagnostics, quick fixes; switched on = installed and registered" },
+        { key: "lspKotlin", text: "Kotlin: kotlin-language-server", icon: "code", checkbox: s.lspKotlin, info: "Completion with auto-import, diagnostics, quick fixes" },
+        { key: "lspXml", text: "XML: LemMinX + Android schemas", icon: "code", checkbox: s.lspXml, info: "Layout, manifest, values, drawables, menus: elements, attributes, values, validation" },
+        { key: "lspRestart", text: "Restart language servers", icon: "autorenew", chevron: true, info: "Installs the servers of the switched-on languages if missing, then restarts them" },
       ];
     }
 
@@ -480,11 +659,394 @@
       if (!action) return;
 
       let task = action;
+      let env = null;
       if (action === "__variants__") task = await this.pickVariant(project);
       else if (action === "__modules__") task = await this.pickModuleTask(project);
       else if (action === "__more__") task = await this.pickMore(project);
       if (!task) return;
-      await this.run(project, task);
+      await this.run(project, task, env);
+    }
+
+    // The terminal has no file watcher, so after the build scripts refreshed the project files (.gradle/lsp-prepared-<stamp>
+    // is written when done) the servers get workspace/didChangeWatchedFiles for them — they reload the project in place.
+    async whenPrepared(project, stamp, action) {
+      const marker = joinUrl(project.url, `.gradle/lsp-prepared-${stamp}`);
+      for (let i = 0; i < 360 && !(await this.exists(marker)); i++) await sleep(5000); // up to 30 min (long first builds)
+      if (!(await this.exists(marker))) return;
+      try {
+        await this.fs(marker).delete();
+      } catch (e) {}
+      await action();
+    }
+
+    envDir() {
+      const s = this.settings;
+      return (s.envDir && s.envDir.trim()) || DEFAULT_ENV_DIR;
+    }
+
+    selectedLanguages() {
+      const s = this.settings;
+      return ["lspJava:java", "lspKotlin:kotlin", "lspXml:xml"].map((p) => p.split(":")).filter(([k]) => s[k]).map(([, v]) => v).join(" ");
+    }
+
+    registerLanguageServers() {
+      const lsp = acode.require("lsp");
+      if (!lsp || typeof lsp.defineServer !== "function" || typeof lsp.upsert !== "function") return 0;
+      const s = this.settings;
+      const bin = this.envDir() + "/lsp/bin";
+      const schemas = "file://" + this.envDir() + "/lsp/schemas";
+      const xmlAssociations = [
+        ["**/res/layout*/*.xml", "android-layout.xsd"], ["**/AndroidManifest.xml", "android-manifest.xsd"], ["**/res/values*/*.xml", "android-values.xsd"],
+        ["**/res/drawable*/*.xml", "android-drawable.xsd"], ["**/res/mipmap*/*.xml", "android-drawable.xsd"], ["**/res/color*/*.xml", "android-drawable.xsd"],
+        ["**/res/anim*/*.xml", "android-anim.xsd"], ["**/res/animator*/*.xml", "android-anim.xsd"], ["**/res/menu/*.xml", "android-menu.xsd"], ["**/res/xml/*.xml", "android-xml.xsd"],
+      ].map(([pattern, file]) => ({ pattern, systemId: schemas + "/" + file }));
+      const defs = [
+        { key: "lspJava", id: "gradle-android-builder-java", label: "Java (Android · jdt.ls)", languages: ["java"], command: bin + "/jdtls", timeout: 120000,
+          init: { settings: { java: { import: { gradle: { enabled: false }, maven: { enabled: false } }, errors: { incompleteClasspath: { severity: "warning" } } } } } },
+        // storagePath: kotlin-language-server keeps its symbol index (imports, workspace symbols) in a SQLite database and
+        // works without it only partially — unimported classes are never suggested and the "Import …" quick fix is missing.
+        { key: "lspKotlin", id: "gradle-android-builder-kotlin", label: "Kotlin (fwcd)", languages: ["kotlin"], command: bin + "/kotlin-language-server", timeout: 180000,
+          init: { storagePath: this.envDir() + "/lsp/kls-db" } },
+        { key: "lspXml", id: "gradle-android-builder-xml", label: "XML (Android · lemminx)", languages: ["xml"], command: bin + "/lemminx", timeout: 30000,
+          init: { settings: { xml: { fileAssociations: xmlAssociations, validation: { enabled: true }, symbols: { enabled: true }, completion: { autoCloseTags: true, autoCloseRemovesContent: true }, format: { enabled: true } } } } },
+      ];
+      this._lspDefs = defs;
+      this._lspIds = defs.map((d) => d.id);
+      const state = this._lspState || (this._lspState = {});
+      let n = 0;
+      for (const d of defs) {
+        const on = !!s[d.key];
+        if (state[d.id] === on) continue; // unchanged: never re-register a running server (Acode would restart it)
+        try {
+          if (on) {
+            lsp.upsert(this.lspDefinition(d));
+            n++;
+          } else if (lsp.servers && typeof lsp.servers.unregister === "function") {
+            lsp.servers.unregister(d.id);
+          }
+          state[d.id] = on;
+        } catch (e) {
+          console.error("[gradle-android-builder] registerLanguageServers:", d.id, e);
+        }
+      }
+      return n;
+    }
+
+    // Event log of the language-server glue (announcements, refreshes, recoveries): <dataDir>/.android-build-env/lsp/plugin-debug.log,
+    // i.e. ~/.android-build-env/lsp/plugin-debug.log in the terminal. Append-only, trimmed to the last ~40 KB.
+    async debugLog(line) {
+      try {
+        const dataDir = await this.dataDir();
+        if (!dataDir) return;
+        const url = joinUrl(dataDir, ".android-build-env/lsp/plugin-debug.log");
+        const prev = (await this.readText(url)) || "";
+        await this.writeText(url, (prev.length > 40000 ? prev.slice(-20000) : prev) + `${new Date().toISOString()} ${line}\n`);
+      } catch (e) {}
+    }
+
+    // Workspace root for the servers: the project folder containing the document (Acode only knows the folders added to
+    // the sidebar; a file opened from recents without its folder would otherwise start a rootless client). Async on
+    // purpose: on the very first request the project list is still loading, and a null answer would create one.
+    async projectRootFor(uri, context) {
+      const u = typeof uri === "string" ? uri : "";
+      const root = context && typeof context.rootUri === "string" ? context.rootUri : "";
+      try {
+        await this.refresh(false);
+        for (const d of ancestors(u)) if (await this.isAndroidProject(d)) return d;
+        for (const d of ancestors(root)) if (await this.isAndroidProject(d)) return d;
+      } catch (e) {
+        await this.debugLog(`rootUri error: ${e && e.message ? e.message : e}`);
+      }
+      return root || null;
+    }
+
+    // ONE client per server for the whole app (useWorkspaceFolders: true): Acode keys the clients by server only, so all
+    // open projects share one server instance per language and switching projects needs no restart. Acode sends
+    // rootUri=null in this mode and the first root as workspaceFolders: kotlin-language-server and LemMinX read those
+    // folders themselves, JDT LS imports only folders announced later (see superviseClients).
+    lspDefinition(d) {
+      const lsp = acode.require("lsp");
+      return lsp.defineServer({
+        id: d.id, label: d.label, languages: d.languages, enabled: true, useWorkspaceFolders: true, command: d.command, args: [],
+        checkCommand: "test -x '" + d.command + "'", installer: { kind: "manual", source: "manual", executable: d.command, binaryPath: d.command },
+        startupTimeout: d.timeout, initializationOptions: d.init,
+        rootUri: (uri, context) => this.projectRootFor(uri, context),
+      });
+    }
+
+    // After the project files changed (a build, or fresh project metadata) tell the running servers through
+    // workspace/didChangeWatchedFiles — the terminal has no file watcher: JDT LS reloads .classpath/.project of the imported
+    // project, kotlin-language-server re-reads kls-classpath.sh when a build file changed (android-env.sh touches it because
+    // KLS caches the classpath by the build file's mtime). Then the active file is re-attached so the server sees it fresh.
+    // `created` = the files were just created (fresh project): Created events make JDT LS import the folder.
+    async refreshServers(project, created = false) {
+      const lsp = acode.require("lsp");
+      const cm = lsp && lsp.clientManager;
+      if (!cm || typeof cm.getActiveClients !== "function" || !this._lspIds) return 0;
+      const type = created ? 1 : 2; // 1 = Created, 2 = Changed
+      const changes = [];
+      for (const name of [".project", ".classpath", "build.gradle", "build.gradle.kts"]) {
+        const url = joinUrl(project.url, name);
+        if (await this.exists(url)) changes.push({ uri: url, type });
+      }
+      if (!changes.length) return 0;
+      let n = 0;
+      for (const st of cm.getActiveClients()) {
+        if (!st || !st.client || !this._lspIds.includes(st.server?.id) || st.server.languages[0] === "xml") continue;
+        try {
+          st.client.notification("workspace/didChangeWatchedFiles", { changes });
+          n++;
+        } catch (e) {
+          console.error("[gradle-android-builder] refreshServers:", st.server?.id, e);
+        }
+      }
+      if (n) this.relaunchActiveFile();
+      await this.debugLog(`refreshServers ${project.name}: notified ${n} server(s), type ${type}`);
+      return n;
+    }
+
+    // Hard reset from the plugin settings ("Language servers" → Restart servers): same calls as Acode's server settings
+    // page when the user flips "Enabled"
+    // (the disabled update stops the managed bridge process, the override keeps the server enabled), then the clients are
+    // disposed explicitly and the active file reconnects once the old bridge is gone.
+    async restartServers() {
+      const lsp = acode.require("lsp");
+      if (!lsp || typeof lsp.upsert !== "function" || !this._lspDefs) return 0;
+      const s = this.settings;
+      const cm = lsp.clientManager;
+      let n = 0;
+      for (const d of this._lspDefs) {
+        if (!s[d.key]) continue;
+        try {
+          if (lsp.servers && typeof lsp.servers.update === "function") {
+            lsp.servers.update(d.id, (current) => ({ ...current, enabled: false }));
+            lsp.servers.update(d.id, (current) => ({ ...current, enabled: true }));
+          } else {
+            const def = this.lspDefinition(d);
+            lsp.upsert({ ...def, enabled: false });
+            lsp.upsert(def);
+          }
+          this.setServerOverride(d.id, { enabled: true });
+          n++;
+        } catch (e) {
+          console.error("[gradle-android-builder] restartServers:", d.id, e);
+        }
+      }
+      if (typeof lsp.stopManagedServer === "function") for (const d of this._lspDefs) if (s[d.key]) lsp.stopManagedServer(d.id);
+      if (cm && typeof cm.disposeServer === "function") for (const d of this._lspDefs) if (s[d.key]) await cm.disposeServer(d.id);
+      if (n) {
+        await sleep(1500); // let the stopped bridge processes go before the file reconnects
+        this.relaunchActiveFile();
+        window.toast(`Language servers restarted (${n})`, 3000);
+      }
+      return n;
+    }
+
+    // Wrap requestInner of a client (the same technique Acode uses for `initialize`): the promise of every
+    // textDocument/completion request passes through plainTextImports. Applied once per client instance.
+    patchCompletion(client) {
+      try {
+        if (typeof client.requestInner !== "function" || client.__gabImports) return;
+        const orig = client.requestInner.bind(client);
+        client.requestInner = (method, params, mapped) => {
+          const req = orig(method, params, mapped);
+          if (method === "textDocument/completion" && req && req.promise) req.promise = req.promise.then(plainTextImports, (e) => Promise.reject(e));
+          return req;
+        };
+        client.__gabImports = true;
+      } catch (e) {
+        console.error("[gradle-android-builder] patchCompletion:", e);
+      }
+    }
+
+    // Re-configure the language servers of the active file (Acode's own "restart LSP"): the clients are created again at
+    // once, open documents are re-sent. Only for files the plugin's servers handle (optionally one language only).
+    relaunchActiveFile(only = null) {
+      try {
+        const lang = this.languageOf(editorManager.activeFile?.uri);
+        if (lang && (!only || lang === only) && typeof editorManager.restartLsp === "function") editorManager.restartLsp();
+      } catch (e) {}
+    }
+
+    languageOf(uri) {
+      if (typeof uri !== "string") return null;
+      return { java: "java", kt: "kotlin", xml: "xml" }[uri.split(".").pop()] || null;
+    }
+
+    // Acode disposes an idle client (and stops its server) 15 s after the last of its files closed; with the shared
+    // per-language servers a longer grace keeps them warm while the user switches projects and files.
+    setClientIdleGrace() {
+      try {
+        const cm = acode.require("lsp")?.clientManager;
+        if (cm && typeof cm.setOptions === "function") cm.setOptions({ clientIdleGracePeriodMs: 5 * 60 * 1000 });
+      } catch (e) {}
+    }
+
+    // Safety net for a client that never comes up. Typical case: Acode's own LSP dialog "Restart server" stops the
+    // bridge process and immediately re-attaches the file — the new client connects to the dying bridge, then keeps
+    // reconnecting to its dead port and stays "pending" until the 120 s startup timeout (no server until the project is
+    // reopened). Detected by: the active file has no client of its server 60 s (Kotlin: 90 s) after activation AND the
+    // bridge port from the axs port file does not answer. Then the stuck client is aborted (disposeServer) and the
+    // file re-attached, which starts a fresh bridge. Checked every 5 s while the file stays active; once per URI per 5 min.
+    watchActiveFile() {
+      const uri = editorManager.activeFile?.uri;
+      const lang = this.languageOf(uri);
+      if (!lang || !this.settings["lsp" + cap(lang)]) return;
+      const now = Date.now();
+      this._watched = this._watched || new Map();
+      if ((this._watched.get(uri) || 0) + 5 * 60 * 1000 > now) return;
+      this._watched.set(uri, now);
+      const id = "gradle-android-builder-" + lang;
+      const need = lang === "kotlin" ? 90000 : 60000;
+      const t0 = Date.now();
+      const timer = setInterval(async () => {
+        if (editorManager.activeFile?.uri !== uri) return clearInterval(timer);
+        const cm = acode.require("lsp")?.clientManager;
+        if (!cm || typeof cm.getActiveClients !== "function") return clearInterval(timer);
+        if (cm.getActiveClients().some((st) => st && st.server?.id === id)) return clearInterval(timer);
+        if (Date.now() - t0 < need) return;
+        clearInterval(timer);
+        let dead = false;
+        try {
+          dead = await this.bridgeDead(lang, id);
+        } catch (e) {}
+        if (!dead) return; // bridge answers: still initializing legitimately (startupTimeout applies)
+        await this.debugLog(`${lang}: no client ${Math.round((Date.now() - t0) / 1000)} s after activation, bridge port dead -> abort the stuck client and re-attach`);
+        try {
+          if (typeof cm.disposeServer === "function") await cm.disposeServer(id);
+        } catch (e) {}
+        this.relaunchActiveFile();
+      }, 5000);
+    }
+
+    // JDT LS does NOT import the folders of initialize.workspaceFolders (only rootUri, which Acode clears in this mode),
+    // but it imports folders announced through workspace/didChangeWorkspaceFolders — and Acode sends that itself only
+    // for folders added after the start. So as soon as a Java client is up, the plugin re-announces every folder the
+    // client knows (client.workspace.getWorkspaceFolders(); duplicates are ignored by JDT LS). A document opened
+    // BEFORE the import stays bound to the fallback project even after didChange, so the active Java file is re-opened
+    // (editorManager.restartLsp) once the import is done. kotlin-language-server and LemMinX read the initial folders
+    // themselves. Polled every 1.5 s; also patches the Java/Kotlin clients for the import fix (plainTextImports).
+    superviseClients() {
+      try {
+        const cm = acode.require("lsp")?.clientManager;
+        if (!cm || typeof cm.getActiveClients !== "function") return;
+        this._folders = this._folders || new WeakMap(); // java client -> folders already announced
+        this._patched = this._patched || new WeakSet(); // clients whose completion responses are rewritten
+        for (const st of cm.getActiveClients()) {
+          if (!st || !st.client) continue;
+          const id = st.server?.id || "";
+          if (/-(java|kotlin)$/.test(id) && !this._patched.has(st.client)) {
+            this._patched.add(st.client);
+            this.patchCompletion(st.client);
+          }
+          if (id !== "gradle-android-builder-java") continue;
+          const ws = st.client.workspace;
+          const folders = (ws && typeof ws.getWorkspaceFolders === "function" && ws.getWorkspaceFolders()) || [];
+          let known = this._folders.get(st.client);
+          if (!known) this._folders.set(st.client, (known = new Set()));
+          const fresh = folders.filter((f) => f && !known.has(f));
+          if (!fresh.length) continue;
+          for (const f of fresh) known.add(f);
+          st.client.notification("workspace/didChangeWorkspaceFolders", { event: { added: fresh.map((uri) => ({ uri, name: basename(uri) || uri })), removed: [] } });
+          this.debugLog(`java client: announced workspace folders ${fresh.join(", ")}`);
+          setTimeout(() => this.relaunchActiveFile("java"), 2500);
+        }
+      } catch (e) {
+        console.error("[gradle-android-builder] superviseClients:", e);
+      }
+    }
+
+    // The axs bridge of a server answers GET /status on the port written to <dataDir>/public/.axs/lsp_ports/<binary>_<serverId>
+    // (Acode's own server stats use the same endpoint). No port file = never started (nothing stuck); a port that does
+    // not answer = the bridge is gone while a client may still be trying it.
+    async bridgeDead(lang, id) {
+      const dataDir = await this.dataDir();
+      if (!dataDir) return false;
+      const bin = { java: "jdtls", kotlin: "kotlin-language-server", xml: "lemminx" }[lang];
+      const port = ((await this.readText(joinUrl(dataDir, `.axs/lsp_ports/${bin}_${id}`))) || "").trim();
+      if (!/^\d+$/.test(port)) return false;
+      try {
+        const ctl = new AbortController();
+        const timer = setTimeout(() => ctl.abort(), 1500);
+        const res = await fetch(`http://127.0.0.1:${port}/status`, { signal: ctl.signal });
+        clearTimeout(timer);
+        return !res.ok;
+      } catch (e) {
+        return true;
+      }
+    }
+
+    setServerOverride(id, partial) {
+      try {
+        const settings = acode.require("settings");
+        if (!settings || !settings.value) return false;
+        const lsp = { ...(settings.value.lsp || {}) };
+        lsp.servers = { ...(lsp.servers || {}) };
+        lsp.servers[id] = { ...(lsp.servers[id] || {}), ...partial };
+        settings.value.lsp = lsp;
+        settings.update({ lsp }, false);
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    enabledLanguages() {
+      const s = this.settings;
+      return ["lspJava:java", "lspKotlin:kotlin", "lspXml:xml"].map((p) => p.split(":")).filter(([k]) => s[k]).map(([, v]) => v);
+    }
+
+    // Languages (of the given keys, default: the switched-on ones) whose server binary is missing in the environment.
+    // Unknown when the environment is not reachable from the app's file API (custom directory): treated as installed.
+    async missingLanguages(keys) {
+      const map = { lspJava: "java", lspKotlin: "kotlin", lspXml: "xml" };
+      const s = this.settings;
+      if (!keys) keys = Object.keys(map).filter((k) => s[k]);
+      if (s.envDir && s.envDir.trim()) return [];
+      const dir = window.cordova?.file?.dataDirectory;
+      if (typeof dir !== "string" || !/^file:/i.test(dir)) return [];
+      const bin = { java: "jdtls", kotlin: "kotlin-language-server", xml: "lemminx" };
+      const missing = [];
+      for (const k of keys) {
+        const lang = map[k];
+        if (!lang || missing.includes(lang)) continue;
+        if (!(await this.exists(joinUrl(dir, `.android-build-env/lsp/bin/${bin[lang]}`)))) missing.push(lang);
+      }
+      return missing;
+    }
+
+    // Installs the given languages in the terminal (the `lsp` pseudo-task of android-env.sh) and calls onPrepared once the
+    // script reports readiness; false when nothing to install or no project is open (then the next build installs).
+    async installLanguages(langs, onPrepared) {
+      if (!langs || !langs.length) return false;
+      const project = this.currentProject();
+      if (!project) {
+        window.toast(`The ${langs.join(", ")} language server${langs.length > 1 ? "s" : ""} will be installed on the next build`, 4000);
+        return false;
+      }
+      window.toast(`Installing the ${langs.join(", ")} language server${langs.length > 1 ? "s" : ""} in the terminal…`, 4000);
+      await this.run(project, "lsp", { ANDROID_LSP: langs.join(" ") }, onPrepared);
+      return true;
+    }
+
+    // A language switch changed: on = the server is registered (and installed when missing, restart after that),
+    // off = the server is unregistered (stopped); the remaining enabled servers are restarted in both cases.
+    async languageServerToggled(key, on) {
+      this.registerLanguageServers();
+      const restart = () => this.restartServers();
+      if (!on) return restart();
+      const missing = await this.missingLanguages([key]);
+      if (!missing.length) return restart();
+      await this.installLanguages(missing, restart);
+    }
+
+    // Settings → "Restart language servers": install what the switched-on languages lack, then restart them.
+    async restartLanguageServers() {
+      const keys = ["lspJava", "lspKotlin", "lspXml"].filter((k) => this.settings[k]);
+      if (!keys.length) return window.toast("Switch on a language first", 3000);
+      const missing = await this.missingLanguages(keys);
+      if (missing.length) return this.installLanguages(missing, () => this.restartServers());
+      return this.restartServers();
     }
 
     async pickVariant(project) {
@@ -605,16 +1167,15 @@
         const segs = f.path.split("/");
         let dir = root;
         for (const s of segs.slice(0, -1)) {
-          if (!(await this.exists(joinUrl(dir, s)))) await this.fs(dir).createDirectory(s);
+          await this.ensureDir(joinUrl(dir, s));
           dir = joinUrl(dir, s);
         }
         const name = segs[segs.length - 1];
         const fileUrl = joinUrl(dir, name);
         if (typeof f.content === "string") {
-          if (await this.exists(fileUrl)) await this.fs(fileUrl).writeFile(f.content);
-          else await this.fs(dir).createFile(name, f.content);
+          await this.writeText(fileUrl, f.content);
         } else {
-          if (!(await this.exists(fileUrl))) await this.fs(dir).createFile(name, "");
+          await this.ensureFile(fileUrl);
           await this.fs(fileUrl).writeFile(f.content);
         }
       }
@@ -670,6 +1231,8 @@
         if (existing.length) return acode.require("alert")("Gradle Android Builder", `Folder already contains:\n${existing.join("\n")}`);
         await this.writeTree(dir, files);
         await this.refresh(true);
+        // The project is complete at this point; the language server metadata is a bonus and must never be reported as a failed creation.
+        await this.ensureLspFiles({ url: dir, path: urlToPath(dir), name }).catch((e) => console.error("[gradle-android-builder] ensureLspFiles:", e));
         window.toast(`"${name}" created`, 3000);
       } catch (e) {
         console.error("[gradle-android-builder] newProject failed:", e);
@@ -747,15 +1310,21 @@
       return t;
     }
 
-    async run(project, task) {
+    async run(project, task, env = {}, onPrepared = null) {
       const script = await this.scriptPath();
       if (!script) return;
       const s = this.settings;
       const parts = [];
       if (s.envDir && s.envDir.trim()) parts.push(`ANDROID_BUILD_ENV=${q(s.envDir.trim())}`);
+      const stamp = String(Date.now());
+      env = { ...(env || {}), ANDROID_LSP_STAMP: stamp };
+      if (!(env || {}).ANDROID_LSP_REMOVE) env.ANDROID_LSP = env.ANDROID_LSP || this.selectedLanguages(); // builds install what is missing
+      // ANDROID_LSP is passed even when empty (every language switched off): then the script leaves the project files alone
+      for (const [k, v] of Object.entries(env)) if (v !== undefined && v !== null && (`${v}`.trim() || k === "ANDROID_LSP")) parts.push(`${k}=${q(`${v}`.trim())}`);
       parts.push("sh", q(script), q(project.path), q(task));
       if (s.extraArgs && s.extraArgs.trim()) parts.push(s.extraArgs.trim());
       const cmd = parts.join(" ");
+      this.whenPrepared(project, stamp, onPrepared || (() => this.refreshServers(project)));
 
       const term = await this.getTerminal();
       if (!term) return acode.require("alert")("Gradle Android Builder", "No terminal available. Run in the terminal:\n" + cmd);
@@ -784,7 +1353,12 @@
       },
       {
         list: plugin.settingsList(),
-        cb: (key, value) => (key === "newProject" ? plugin.newProject() : plugin.saveSetting(key, value)),
+        cb: (key, value) => {
+          if (key === "newProject") return plugin.newProject();
+          if (key === "lspRestart") return plugin.restartLanguageServers();
+          plugin.saveSetting(key, value);
+          if (/^lsp(Java|Kotlin|Xml)$/.test(key)) return plugin.languageServerToggled(key, value);
+        },
       },
     );
     acode.setPluginUnmount(PLUGIN_ID, () => plugin.destroy());
