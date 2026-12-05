@@ -3,7 +3,7 @@
   "id": "com.rezvorck.gradleandroidbuilder",
   "name": "Gradle Android Builder",
   "main": "main.js",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "readme": "readme.md",
   "changelogs": "changelog.md",
   "icon": "icon.png",

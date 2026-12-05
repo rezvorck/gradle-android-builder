@@ -12,6 +12,7 @@
     lspJava: true,
     lspKotlin: true,
     lspXml: true,
+    lspStopOnBuild: true,
   };
   // Terminal-visible location of the environment created by android-env.sh (HOME=/public in Acode's terminal).
   const DEFAULT_ENV_DIR = "/public/.android-build-env";
@@ -602,6 +603,7 @@
         { key: "lspJava", text: "Java: Eclipse JDT LS", icon: "code", checkbox: s.lspJava, info: "Completion with auto-import, diagnostics, quick fixes; switched on = installed and registered" },
         { key: "lspKotlin", text: "Kotlin: kotlin-language-server", icon: "code", checkbox: s.lspKotlin, info: "Completion with auto-import, diagnostics, quick fixes" },
         { key: "lspXml", text: "XML: LemMinX + Android schemas", icon: "code", checkbox: s.lspXml, info: "Layout, manifest, values, drawables, menus: elements, attributes, values, validation" },
+        { key: "lspStopOnBuild", text: "Stop language servers during builds", icon: "power_settings_new", checkbox: s.lspStopOnBuild, info: "Frees RAM for Gradle (large projects); the servers come back when the build is over" },
         { key: "lspRestart", text: "Restart language servers", icon: "autorenew", chevron: true, info: "Installs the servers of the switched-on languages if missing, then restarts them" },
       ];
     }
@@ -671,12 +673,55 @@
     // is written when done) the servers get workspace/didChangeWatchedFiles for them — they reload the project in place.
     async whenPrepared(project, stamp, action) {
       const marker = joinUrl(project.url, `.gradle/lsp-prepared-${stamp}`);
-      for (let i = 0; i < 360 && !(await this.exists(marker)); i++) await sleep(5000); // up to 30 min (long first builds)
+      for (let i = 0; i < 2160 && !(await this.exists(marker)); i++) await sleep(5000); // up to 3 h (from-scratch builds of 100+ module projects take ~50 min)
       if (!(await this.exists(marker))) return;
       try {
         await this.fs(marker).delete();
       } catch (e) {}
       await action();
+    }
+
+    // After a build (the marker appeared, also on a failed one: the script's die() writes it): tell the running servers
+    // about the changed project files; when servers were stopped for the build, the active file is re-attached so Acode
+    // starts them again — whatever its language (Acode's built-ins were stopped too).
+    async afterBuild(project, reattach = false) {
+      const n = await this.refreshServers(project);
+      if (!n && reattach) {
+        try {
+          if (typeof editorManager.restartLsp === "function") editorManager.restartLsp();
+        } catch (e) {}
+      } else if (!n) this.relaunchActiveFile();
+    }
+
+    // Stops a server's process and clients. Acode's servers.unregister() only drops the definition: a running instance
+    // would otherwise stay in memory until its files close and the idle grace (5 min) passes.
+    stopServer(id) {
+      try {
+        const lsp = acode.require("lsp");
+        if (typeof lsp.stopManagedServer === "function") lsp.stopManagedServer(id);
+        if (lsp.clientManager && typeof lsp.clientManager.disposeServer === "function") lsp.clientManager.disposeServer(id);
+      } catch (e) {}
+    }
+
+    // Large projects need the RAM: every running language server (this plugin's and Acode's built-ins) is stopped before
+    // the command goes to the terminal and comes back after the build (afterBuild). Acode starts a server only when a
+    // file of its language is attached, so nothing restarts on its own while Gradle runs.
+    async releaseServersForBuild() {
+      const lsp = acode.require("lsp");
+      const cm = lsp && lsp.clientManager;
+      if (!cm || typeof cm.getActiveClients !== "function") return 0;
+      const ids = new Set();
+      for (const st of cm.getActiveClients()) if (st && st.server && st.server.id) ids.add(st.server.id);
+      let n = 0;
+      for (const id of ids) {
+        try {
+          if (typeof lsp.stopManagedServer === "function") lsp.stopManagedServer(id);
+          if (typeof cm.disposeServer === "function") await cm.disposeServer(id);
+          n++;
+        } catch (e) {}
+      }
+      await this.debugLog(`released ${n} language server(s) for the build`);
+      return n;
     }
 
     envDir() {
@@ -723,6 +768,7 @@
             n++;
           } else if (lsp.servers && typeof lsp.servers.unregister === "function") {
             lsp.servers.unregister(d.id);
+            this.stopServer(d.id);   // a switched-off language must not keep its running server in memory
           }
           state[d.id] = on;
         } catch (e) {
@@ -1324,7 +1370,8 @@
       parts.push("sh", q(script), q(project.path), q(task));
       if (s.extraArgs && s.extraArgs.trim()) parts.push(s.extraArgs.trim());
       const cmd = parts.join(" ");
-      this.whenPrepared(project, stamp, onPrepared || (() => this.refreshServers(project)));
+      const released = s.lspStopOnBuild && !(env || {}).ANDROID_LSP_REMOVE ? await this.releaseServersForBuild() : 0;
+      this.whenPrepared(project, stamp, onPrepared || (() => this.afterBuild(project, released > 0)));
 
       const term = await this.getTerminal();
       if (!term) return acode.require("alert")("Gradle Android Builder", "No terminal available. Run in the terminal:\n" + cmd);

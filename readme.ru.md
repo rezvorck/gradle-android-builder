@@ -1,6 +1,6 @@
 <div align="center">
 
-[English](https://github.com/rezvorck/gradle-android-builder/blob/v1.1.0/readme.md) · **Русский**
+[English](https://github.com/rezvorck/gradle-android-builder/blob/v1.1.1/readme.md) · **Русский**
 
 <p>
   Сборка Gradle-проектов Android (APK, AAB, AAR) в терминале Acode (Alpine Linux).<br/>
@@ -8,7 +8,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-1.1.0-3DDC84?style=for-the-badge&logo=semver" alt="Версия 1.1.0" />
+  <img src="https://img.shields.io/badge/version-1.1.1-3DDC84?style=for-the-badge&logo=semver" alt="Версия 1.1.1" />
   <img src="https://img.shields.io/badge/license-MIT-3B82F6?style=for-the-badge&logo=open-source-initiative" alt="Лицензия: MIT" />
   <img src="https://img.shields.io/badge/Acode-963%2B-7C3AED?style=for-the-badge&logo=android" alt="Acode 963+" />
   <img src="https://img.shields.io/badge/platform-Alpine%20Linux%20aarch64-0EA5E9?style=for-the-badge&logo=linux" alt="Платформа: Alpine Linux aarch64" />
@@ -37,7 +37,7 @@
 | **Module…** | один модуль с его вариантами и задачами (`:core:app:assembleDebug`) |
 | **Clean** · **More…** | `clean`; lint, unit‑тесты, `build`, другие задачи проекта, любая своя задача |
 
-Настройки плагина: *New project*, переключатели языковых серверов (Java / Kotlin / XML) и под ними *Restart language servers*, дополнительные аргументы `gradlew` (например `--no-daemon --stacktrace`), каталог окружения (`ANDROID_BUILD_ENV`, по умолчанию `~/.android-build-env`).
+Настройки плагина: *New project*, переключатели языковых серверов (Java / Kotlin / XML), *Stop language servers during builds*, под ними *Restart language servers*, дополнительные аргументы `gradlew` (например `--no-daemon --stacktrace`), каталог окружения (`ANDROID_BUILD_ENV`, по умолчанию `~/.android-build-env`).
 
 ## 📦 Что устанавливается
 
@@ -70,6 +70,7 @@
 - Подсветка Kotlin для `.kt` и `build.gradle.kts` идёт из плагина *Additional Language Modes* (с Acode 1.13.8 его больше нет в ядре) — он ставится вместе с этим плагином
 - Сеть для первых сборок: services.gradle.org, dl.google.com, repo.maven.apache.org, plugins.gradle.org, github.com. Если в `gradle.properties` проекта прописано `systemProp.https.protocols=TLSv1,TLSv1.1,TLSv1.2`, dl.google.com может быть недоступен в сетях, отвечающих только на TLS 1.3, — добавьте `-Dhttps.protocols=TLSv1.2,TLSv1.3` в аргументы `gradlew` плагина
 - RAM от 6 ГБ, рекомендуется 16 ГБ; ~4 ГБ свободно для окружения плюс кэши Gradle; первая сборка занимает 10–30 минут в зависимости от сети, следующие — 1–3 минуты
+- Большие проекты (100+ модулей): демоны Gradle и Kotlin берут heap, прописанный в `gradle.properties` проекта — при 16 ГБ держите каждый в пределах 4 ГБ; на время сборки плагин останавливает языковые серверы, а если Acode всё же убивается системой, добавьте `-Dorg.gradle.workers.max=2` в аргументы `gradlew` плагина
 
 ## 🙏 Благодарности
 

@@ -25,7 +25,11 @@ fi
 info() { printf "${C_B}==> %s${C_0}\n" "$*"; }
 ok()   { printf "${C_G} -> %s${C_0}\n" "$*"; }
 warn() { printf "${C_Y} !  %s${C_0}\n" "$*" >&2; }
-die()  { printf "${C_R}!!! %s${C_0}\n" "$*" >&2; exit 1; }
+die()  { printf "${C_R}!!! %s${C_0}\n" "$*" >&2; build_marker || true; exit 1; }
+# Readiness marker of the plugin (ANDROID_LSP_STAMP=<ts>): .gradle/lsp-prepared-<ts> tells the plugin that the project
+# files are ready (it then refreshes the servers). Also written by die(), so the servers the plugin stopped for the
+# build are re-attached even when the build fails.
+build_marker() { [ -n "${ANDROID_LSP_STAMP:-}" ] && [ -n "${PROJECT_DIR:-}" ] && { mkdir -p "$PROJECT_DIR/.gradle"; : > "$PROJECT_DIR/.gradle/lsp-prepared-$ANDROID_LSP_STAMP"; }; return 0; }
 has()  { command -v "$1" >/dev/null 2>&1; }
 # All deletions go through busybox rm explicitly: /bin/rm on this system is a wrapper that recurses through directory
 # symlinks (unlinking the TARGET's files) and ignores the flags — fatal for `rm -rf` on a tree containing such links.
@@ -261,11 +265,16 @@ CLASSPATH_INIT=$(cat <<'INIT_GRADLE_EOF'
 import org.gradle.api.DefaultTask
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.tasks.Input
-import org.gradle.api.tasks.Internal
+import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
 
 abstract class PrintLspClasspath extends DefaultTask {
-    @Internal
+    // Input files (not @Internal): run standalone, the task schedules the tasks that build its project dependencies
+    // (library jars, R.jar); otherwise their resolution failed with "No task declared this project as part of an input"
+    @InputFiles
+    @PathSensitive(PathSensitivity.NONE)
     abstract ConfigurableFileCollection getClasspath()
     @Input
     abstract Property<String> getOutputFile()   // -PlspClasspathFile=<file>: append the paths there (collected by the build)
@@ -281,7 +290,8 @@ abstract class PrintLspClasspath extends DefaultTask {
     }
 }
 
-gradle.allprojects { project ->
+// beforeProject (one project per block) instead of allprojects: works with org.gradle.unsafe.isolated-projects=true
+gradle.beforeProject { project ->
     ["com.android.application", "com.android.library"].each { pluginId ->
         project.pluginManager.withPlugin(pluginId) {
             if (project.tasks.findByName("printLspClasspath") != null) return
@@ -302,11 +312,14 @@ gradle.allprojects { project ->
 }
 // A project without Android modules (plain JVM, or only settings.gradle): the task name must still exist, otherwise
 // `gradlew <task> printLspClasspath` fails with "Task 'printLspClasspath' not found".
-gradle.projectsEvaluated {
-    if (gradle.rootProject.tasks.findByName("printLspClasspath") == null) {
-        gradle.rootProject.tasks.register("printLspClasspath") {
-            group = "help"
-            description = "No Android module in this build: nothing to print for the language servers"
+gradle.beforeProject { project ->
+    if (project.path != ":") return
+    project.afterEvaluate {
+        if (project.tasks.findByName("printLspClasspath") == null) {
+            project.tasks.register("printLspClasspath") {
+                group = "help"
+                description = "No Android module in this build: nothing to print for the language servers"
+            }
         }
     }
 }
@@ -487,8 +500,7 @@ case "$CMD" in
   gitignore)   pj_gitignore ;;
   *) echo "usage: sh android-env.sh lsp-project [all|classpath|classpath-only|eclipse|kls|cxx|schemas|gitignore] [projectDir]" >&2; return 2 ;;
 esac
-# readiness marker: the plugin passes ANDROID_LSP_STAMP=<ts> and restarts the language servers once it appears
-if [ -n "${ANDROID_LSP_STAMP:-}" ] && [ "$CMD" = all ]; then mkdir -p "$PROJECT/.gradle"; : > "$PROJECT/.gradle/lsp-prepared-$ANDROID_LSP_STAMP"; fi
+build_marker   # readiness marker: the plugin passes ANDROID_LSP_STAMP=<ts> and re-attaches the language servers once it appears (any amount of LSP work, including "cxx" only)
 return 0
 }
 
@@ -3726,6 +3738,11 @@ export PATH="$JAVA_HOME/bin:$PATH"
 } > "$ENV_DIR/env.sh"
 
 cd "$PROJECT_DIR"
+case "$TASK" in *clean*)
+  # idle daemons of earlier runs keep files of the build dirs open and make clean fail to delete them: stop them first
+  info "Stopping idle Gradle daemons"
+  sh ./gradlew --stop >/dev/null 2>&1 || true ;;
+esac
 set -- $TASK
 [ -n "$AAPT2_BIN" ] && set -- -Pandroid.aapt2FromMavenOverride="$AAPT2_BIN" -Pandroid.suppressUnsupportedOptionWarnings=android.aapt2FromMavenOverride "$@"
 # Language servers: when the project files are refreshed after this build anyway, the classpath task runs inside the

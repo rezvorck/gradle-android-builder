@@ -1,6 +1,6 @@
 <div align="center">
 
-**English** · [Русский](https://github.com/rezvorck/gradle-android-builder/blob/v1.1.0/readme.ru.md)
+**English** · [Русский](https://github.com/rezvorck/gradle-android-builder/blob/v1.1.1/readme.ru.md)
 
 <p>
   Build Gradle-based Android projects (APK, AAB, AAR) in the Acode terminal (Alpine Linux).<br/>
@@ -8,7 +8,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-1.1.0-3DDC84?style=for-the-badge&logo=semver" alt="Version 1.1.0" />
+  <img src="https://img.shields.io/badge/version-1.1.1-3DDC84?style=for-the-badge&logo=semver" alt="Version 1.1.1" />
   <img src="https://img.shields.io/badge/license-MIT-3B82F6?style=for-the-badge&logo=open-source-initiative" alt="License: MIT" />
   <img src="https://img.shields.io/badge/Acode-963%2B-7C3AED?style=for-the-badge&logo=android" alt="Acode 963+" />
   <img src="https://img.shields.io/badge/platform-Alpine%20Linux%20aarch64-0EA5E9?style=for-the-badge&logo=linux" alt="Platform: Alpine Linux aarch64" />
@@ -37,7 +37,7 @@ Tap 🤖 in the header or press <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Shift</kbd>+
 | **Module…** | one module with its variants and tasks (`:core:app:assembleDebug`) |
 | **Clean** · **More…** | `clean`; lint, unit tests, `build`, other project tasks, any custom task |
 
-Plugin settings: *New project*, the language server switches (Java / Kotlin / XML) with *Restart language servers*, extra `gradlew` arguments (e.g. `--no-daemon --stacktrace`), the environment directory (`ANDROID_BUILD_ENV`, default `~/.android-build-env`).
+Plugin settings: *New project*, the language server switches (Java / Kotlin / XML), *Stop language servers during builds*, *Restart language servers*, extra `gradlew` arguments (e.g. `--no-daemon --stacktrace`), the environment directory (`ANDROID_BUILD_ENV`, default `~/.android-build-env`).
 
 ## 📦 What gets installed
 
@@ -70,6 +70,7 @@ Known limits: kotlin-language-server caps its completion list at 75 fuzzy matche
 - Kotlin syntax for `.kt` and `build.gradle.kts` comes from the *Additional Language Modes* plugin (Acode 1.13.8 moved it out of the core) — it is installed together with this plugin
 - Network for the first builds: services.gradle.org, dl.google.com, repo.maven.apache.org, plugins.gradle.org, github.com. If the project's `gradle.properties` pins `systemProp.https.protocols=TLSv1,TLSv1.1,TLSv1.2`, dl.google.com may be unreachable on networks that answer TLS 1.3 only — add `-Dhttps.protocols=TLSv1.2,TLSv1.3` to the plugin's *gradlew arguments*
 - RAM 6 GB minimum, 16 GB recommended; ~4 GB free for the environment plus Gradle caches; the first build takes 10–30 minutes depending on the network, the next ones 1–3 minutes
+- Large projects (100+ modules): Gradle and Kotlin daemons take the heaps the project's `gradle.properties` declares — with 16 GB keep each at 4 GB or less; the plugin stops the language servers while a build runs, and if Acode is still killed by the system add `-Dorg.gradle.workers.max=2` to the plugin's *gradlew arguments*
 
 ## 🙏 Acknowledgements
 

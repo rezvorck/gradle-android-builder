@@ -3,6 +3,22 @@
 All notable changes to **Gradle Android Builder** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.1.1 · 2026-12-05
+
+### ✨ Added
+
+- 🛑 **Stop language servers during builds** (plugin settings, on by default): every running language server — this plugin's and Acode's built‑ins — is stopped before Gradle starts and comes back when the build is over (after a failed one too), so the memory goes to the build instead; with large projects this is what keeps Acode from being killed by the system.
+
+### 🔧 Changed
+
+- `clean` stops idle Gradle daemons first: daemons of earlier runs kept files of the build directories open and made `clean` fail to delete them.
+- The classpath task of the language servers is collected correctly when the project uses isolated projects (`org.gradle.unsafe.isolated-projects=true`); run standalone, it now schedules the library modules it needs instead of failing on project dependencies.
+
+### 🐛 Fixed
+
+- Builds longer than 30 minutes: the plugin gave up waiting after half an hour and never refreshed the language servers afterwards.
+- Switching a language off stops its running server at once: unregistering a server in Acode only drops the definition, so the instance used to stay in memory until its files were closed.
+
 ## 1.1.0 · 2026-12-05
 
 ### ✨ Added
